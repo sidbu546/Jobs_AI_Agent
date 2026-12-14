@@ -23,7 +23,7 @@ from ingestion.jobicy import JobicyAdapter  # noqa: E402
 from ingestion.lever import LeverAdapter  # noqa: E402
 from ingestion.remotive import RemotiveAdapter  # noqa: E402
 from match.agent import MatchAgent  # noqa: E402
-from tailor.keyword_tailor import build_cover_letter, keyword_tailor  # noqa: E402
+from orchestrator.graph import run_tailor_draft  # noqa: E402
 
 st.set_page_config(page_title="Jobs AI Agent", page_icon="🎯", layout="wide")
 
@@ -387,10 +387,8 @@ with tab_tailor:
         st.markdown("---")
 
         stale = st.session_state.get("tailored_for_job") != active_job.dedup_key
-        regen_clicked = st.button(
-            "Regenerate" if not stale else "Generate Tailored Resume + Cover Letter",
-            type="primary",
-        )
+        # Drafts automatically for a newly selected job; the button gives a fresh draft.
+        regen_clicked = st.button("Regenerate", type="primary")
 
         if stale or regen_clicked:
             spinner_msg = (
@@ -398,46 +396,19 @@ with tab_tailor:
                 if _has_llm else "Tailoring your resume to this job…"
             )
             with st.spinner(spinner_msg):
-                # Cheap local pass — always computed, used for the "matched
-                # keywords" evidence shown in Match Notes regardless of mode.
-                kw_tailored = keyword_tailor(active_job, profile)
-
-                if _has_llm:
-                    from draft.agent import DraftAgent
-                    from tailor.agent import TailoringAgent
-                    from tailor.rewrite_agent import RewriteAgent
-
-                    # Real selection: Claude reads the full JD (incl. any company
-                    # overview) and picks/orders real bullets by genuine relevance,
-                    # instead of raw keyword-frequency overlap.
-                    tailored = TailoringAgent().tailor(active_job)
-                    tailored["matched_keywords"] = kw_tailored["matched_keywords"]
-
-                    all_bullets, slots = [], []
-                    for exp in tailored["experiences"]:
-                        for i in range(len(exp.get("selected_bullets", []))):
-                            all_bullets.append(exp["selected_bullets"][i])
-                            slots.append((exp["selected_bullets"], i))
-                    for proj in tailored["projects"]:
-                        for i in range(len(proj.get("selected_bullets", []))):
-                            all_bullets.append(proj["selected_bullets"][i])
-                            slots.append((proj["selected_bullets"], i))
-
-                    if all_bullets:
-                        rewritten = RewriteAgent().rewrite_bullets(all_bullets, active_job)
-                        for (container, i), new_bullet in zip(slots, rewritten):
-                            container[i] = new_bullet
-                    tailored["method"] = "Claude-select + Claude-rewrite"
-
-                    cover = DraftAgent().draft_cover_letter(active_job, tailored)
-                else:
-                    tailored = kw_tailored
-                    cover = build_cover_letter(active_job, profile, tailored)
+                # LangGraph orchestrates: keyword pass → (Claude select → rewrite)
+                # in parallel with the Claude cover letter, or the template path
+                # when there's no API key. See orchestrator/graph.py.
+                tailored, cover = run_tailor_draft(active_job, profile, use_llm=_has_llm)
             st.session_state["tailored"] = tailored
             st.session_state["cover"] = cover
             st.session_state["tailored_for_job"] = active_job.dedup_key
 
-        if "tailored" in st.session_state and st.session_state.tailored:
+        # Only show results generated for THIS job — not leftovers from the previous one.
+        if (
+            st.session_state.get("tailored")
+            and st.session_state.get("tailored_for_job") == active_job.dedup_key
+        ):
             tailored = st.session_state["tailored"]
             cover = st.session_state["cover"]
 

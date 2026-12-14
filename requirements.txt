@@ -1,6 +1,6 @@
 # Deployment requirements — what the Streamlit app process actually imports.
-# pyproject.toml remains the full dev/spec list (incl. langgraph for the
-# orchestrator pipeline, playwright for future ATS auto-fill, pytest, etc.);
+# pyproject.toml remains the full dev/spec list (incl. the langchain extras,
+# playwright for future ATS auto-fill, pytest, etc.);
 # those are deliberately left out here to keep Hugging Face Spaces builds
 # small and fast.
 
@@ -22,6 +22,7 @@ tenacity>=8.5.0
 sentence-transformers>=3.0.0
 numpy
 
-# LLM + MCP
+# LLM + MCP + orchestration
 anthropic>=0.30.0
 mcp>=1.2.0
+langgraph>=0.2.0
