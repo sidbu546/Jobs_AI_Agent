@@ -25,9 +25,14 @@ def test_prefilter_passes_ml_engineer():
     assert _passes_pre_filter(_make_job("Machine Learning Engineer"))
 
 
-def test_prefilter_passes_senior_ml():
-    # Senior ML/AI titles are allowed — many entry-level AI roles carry "Senior" at startups
-    assert _passes_pre_filter(_make_job("Senior Machine Learning Engineer"))
+def test_prefilter_blocks_senior_ml():
+    # The search targets entry/mid-level roles; senior titles typically require 4+ years.
+    assert not _passes_pre_filter(_make_job("Senior Machine Learning Engineer"))
+
+
+def test_prefilter_entry_level_overrides_seniority_block():
+    # An explicit entry-level word wins over a seniority word in the same title.
+    assert _passes_pre_filter(_make_job("ML Engineer, New Grad - Lead Generation Team"))
 
 def test_prefilter_blocks_director():
     assert not _passes_pre_filter(_make_job("Director of AI"))
