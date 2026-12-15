@@ -30,13 +30,27 @@ flowchart TD
         JB[Jobicy API]
     end
 
-    GH --> STORE[(SQLite job store)]
-    LV --> STORE
-    RM --> STORE
-    JB --> STORE
+    GH --> MATCH
+    LV --> MATCH
+    RM --> MATCH
+    JB --> MATCH
 
-    STORE --> MATCH[Match Agent<br/>sentence-transformers embeddings]
-    MATCH --> QUEUE[Review Queue]
+    subgraph GRAPH["LangGraph application_graph — one thread per job"]
+        MATCH[match<br/>sentence-transformers embeddings] -->|below threshold| DISCARD[discard]
+        MATCH -->|matched| PAUSE1(("⏸ wait in<br/>Review Queue"))
+        PAUSE1 -->|you open the job| KW
+
+        subgraph TD_GRAPH["tailor_draft subgraph"]
+            KW[keyword_tailor] --> SELECT[select_bullets<br/>Tailoring Agent: real bullets only]
+            SELECT --> REWRITE[rewrite_bullets<br/>Rewrite Agent: wording only,<br/>guards against changed numbers]
+            KW --> COVER[draft_cover_letter<br/>Draft Agent: flags ungrounded claims]
+        end
+
+        REWRITE --> REVIEW{"⏸ human_review<br/>edit in browser, then Approve"}
+        COVER --> REVIEW
+    end
+
+    MATCH --> STORE[(SQLite job store)]
 
     subgraph MCP["MCP layer — the only path to real profile data"]
         PS[profile_server.py<br/>get_profile_summary / get_experiences /<br/>get_projects / get_work_auth_answer]
@@ -44,16 +58,11 @@ flowchart TD
     end
 
     PD[(profile_data/*.yaml)] --> PS
+    PS -.MCP tool calls.-> SELECT
+    PS -.MCP tool calls.-> COVER
 
-    QUEUE --> TAILOR[Tailoring Agent<br/>selects/reorders real bullets by JD fit]
-    PS -.MCP tool calls.-> TAILOR
-    TAILOR --> REWRITE[Rewrite Agent<br/>rephrases wording only,<br/>guards against changed numbers]
-    REWRITE --> DRAFT[Draft Agent<br/>cover letter + outreach email,<br/>flags ungrounded claims]
-    PS -.MCP tool calls.-> DRAFT
-
-    DRAFT --> REVIEW{Human review<br/>edit in browser}
     REVIEW --> DOWNLOAD[Download resume/cover letter]
-    REVIEW --> SEND[Send via Gmail]
+    REVIEW --> SEND[Send outreach via Gmail]
     SEND -.MCP tool call.-> GS
 ```
 
@@ -67,6 +76,44 @@ flowchart TD
   genuine relevance, `tailor/rewrite_agent.py` rephrases wording to echo the JD's own
   terminology, and `draft/agent.py`'s `DraftAgent` writes a cover letter and outreach emails
   that reference the company's actual stated mission and connect it to real projects.
+
+## Orchestration (LangGraph)
+
+The app runs every job through one LangGraph state machine, `application_graph` in
+`orchestrator/graph.py`:
+
+```
+START → match ─┬─→ ⏸ tailor_draft → ⏸ human_review → END
+               └─→ discard → END
+```
+
+Each job is its own graph thread (`thread_id` = the job's dedup key), saved by a checkpointer,
+so a job's run can stop and pick up later. It pauses at two points, both human-in-the-loop:
+
+1. **Before `tailor_draft`.** **Discover** runs every fetched job through `match`. Jobs below
+   the threshold go to `discard`; matched jobs pause and wait in the **Review Queue**. Claude
+   is only called when you open a job with **Tailor & Draft →**, which resumes that job's thread.
+   Without this pause, one search would draft every matched job.
+2. **Inside `human_review`.** The drafts wait for you to edit them. **✓ Approve** resumes the
+   thread with your final text, the run ends, and the job leaves the Review Queue.
+   **Regenerate** runs the job through the graph again for a new draft.
+
+`tailor_draft` is a subgraph of its own:
+
+```
+keyword_tailor ─┬─ AI mode ────→ select_bullets → rewrite_bullets ─→ END
+                │                draft_cover_letter ───────────────→ END   (runs in parallel)
+                └─ local mode ─→ template_cover_letter ────────────→ END
+```
+
+The cover letter is drafted from the profile and the job description alone, so it runs at the
+same time as bullet selection and rewriting. That saves one Claude call's worth of waiting per
+job. Each node still reads profile data through MCP, the same as calling the agents directly.
+
+Matching for a whole search is done in one vectorised embedding pass; each job's `match` node
+then applies the threshold and routes it. Checkpoints are kept in memory: they survive
+Streamlit reruns but not an app restart. After a restart, opening a job re-runs `match` (fast,
+no Claude calls) before drafting.
 
 ## Why MCP
 
@@ -117,10 +164,8 @@ draft/          Cover letter and recruiter-outreach-email generation (grounded, 
 outreach/       Recruiter discovery helpers (LinkedIn search links, company-site lookup)
                 and the Gmail MCP client
 mcp_servers/    profile_server.py and gmail_server.py — the two MCP tool servers
-orchestrator/   LangGraph state-machine pipeline (match → tailor → draft → human review).
-                Defines the same flow as an importable async pipeline; the Streamlit app
-                currently calls the tailor/draft agents directly rather than through this
-                graph — kept as the reusable pipeline definition for non-UI use (CLI, batch).
+orchestrator/   LangGraph pipeline the app runs (match → tailor_draft → human_review, with
+                discard for low scores) — see "Orchestration (LangGraph)" above.
 profile_data/   Your real profile as YAML (gitignored where sensitive — see below)
 eval/           Faithfulness/relevance eval harness, run as a CI gate
 fill/           Placeholder for future ATS auto-fill — not yet implemented
@@ -184,7 +229,9 @@ need persistence.
 ./run.sh
 ```
 
-This is `.venv/bin/streamlit run app/main.py`. First launch installs/imports
+This is `.venv/bin/streamlit run app/main.py`. To try local mode without removing your key
+from `.env`, run `ANTHROPIC_API_KEY= ./run.sh`. The empty value wins over `.env` for that run
+only, and the sidebar shows "Local mode". First launch installs/imports
 `sentence-transformers` (used for semantic match scoring) lazily on your first search — this
 can take a while depending on your machine and network, but only happens once per process.
 

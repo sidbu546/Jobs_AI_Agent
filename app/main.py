@@ -22,8 +22,7 @@ from ingestion.greenhouse import GreenhouseAdapter  # noqa: E402
 from ingestion.jobicy import JobicyAdapter  # noqa: E402
 from ingestion.lever import LeverAdapter  # noqa: E402
 from ingestion.remotive import RemotiveAdapter  # noqa: E402
-from match.agent import MatchAgent  # noqa: E402
-from orchestrator.graph import run_tailor_draft  # noqa: E402
+from orchestrator.graph import approve_job, draft_for_job, match_jobs  # noqa: E402
 
 st.set_page_config(page_title="Jobs AI Agent", page_icon="🎯", layout="wide")
 
@@ -292,16 +291,18 @@ with tab_discover:
             else:
                 st.info(f"Fetched **{len(all_raw)}** listings → **{len(unique_jobs)}** unique. Scoring…")
 
-                agent = MatchAgent(profile, threshold=threshold)
+                # Each job runs through the LangGraph pipeline's `match` step: low
+                # scores go to `discard`; matched jobs pause before tailor_draft and
+                # wait in the Review Queue (no Claude calls until you open one).
                 with st.spinner(f"Scoring {len(unique_jobs)} jobs against your profile…"):
-                    scored_jobs = agent.score_batch(unique_jobs)
+                    results = match_jobs(unique_jobs, profile, threshold, use_llm=_has_llm)
 
                 new_count = matched_count = 0
                 matched_jobs = []
-                for scored in scored_jobs:
+                for scored, matched in results:
                     if store.upsert(scored):
                         new_count += 1
-                    if agent.is_worth_applying(scored):
+                    if matched:
                         matched_count += 1
                         matched_jobs.append(scored)
 
@@ -396,13 +397,28 @@ with tab_tailor:
                 if _has_llm else "Tailoring your resume to this job…"
             )
             with st.spinner(spinner_msg):
-                # LangGraph orchestrates: keyword pass → (Claude select → rewrite)
-                # in parallel with the Claude cover letter, or the template path
-                # when there's no API key. See orchestrator/graph.py.
-                tailored, cover = run_tailor_draft(active_job, profile, use_llm=_has_llm)
-            st.session_state["tailored"] = tailored
-            st.session_state["cover"] = cover
+                # Resumes this job's LangGraph thread (paused after `match`) through
+                # tailor_draft; it then pauses again at human_review for Approve.
+                # See orchestrator/graph.py.
+                state = draft_for_job(
+                    active_job, profile, threshold, use_llm=_has_llm, regenerate=regen_clicked
+                )
+            st.session_state["tailored"] = state.get("tailored") or {}
+            st.session_state["cover"] = state.get("cover_letter", "")
+            st.session_state["skip_reason"] = state.get("skip_reason", "")
             st.session_state["tailored_for_job"] = active_job.dedup_key
+            if regen_clicked:
+                # New draft: back to awaiting review, and let the edit boxes
+                # pick up the new text instead of keeping the old widget state.
+                for k in ("approved_", "resume_text_", "cover_text_"):
+                    st.session_state.pop(f"{k}{active_job.dedup_key}", None)
+
+        skip_reason = st.session_state.get("skip_reason")
+        if skip_reason and st.session_state.get("tailored_for_job") == active_job.dedup_key:
+            st.warning(
+                f"Not drafted — {skip_reason}. Lower the match threshold in the sidebar, "
+                "then click Regenerate."
+            )
 
         # Only show results generated for THIS job — not leftovers from the previous one.
         if (
@@ -576,6 +592,28 @@ with tab_tailor:
                     )
                 if not _has_llm:
                     st.caption("To have Claude rewrite bullets in this job's language, set ANTHROPIC_API_KEY in .env.")
+
+            # ── human_review: the graph is paused here until you approve ──
+            st.markdown("---")
+            approved_key = f"approved_{active_job.dedup_key}"
+            if st.session_state.get(approved_key):
+                st.success("Approved — this job is done and removed from the Review Queue.")
+            elif st.button("✓ Approve resume + cover letter", key=f"approve_{active_job.dedup_key}"):
+                try:
+                    approve_job(
+                        active_job,
+                        resume=st.session_state.get(f"resume_text_{active_job.dedup_key}", ""),
+                        cover_letter=st.session_state.get(f"cover_text_{active_job.dedup_key}", ""),
+                    )
+                except ValueError:
+                    st.warning(
+                        "This draft isn't waiting for review anymore (the app may have "
+                        "restarted). Click Regenerate, then approve."
+                    )
+                else:
+                    store.mark_seen(active_job.dedup_key)
+                    st.session_state[approved_key] = True
+                    st.rerun()
 
 
 # ── Profile ──────────────────────────────────────────────────────────────────
